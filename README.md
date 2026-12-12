@@ -59,9 +59,18 @@ Two tools come with it: `ollama_web_search` and `ollama_web_fetch` call `/api/we
 Quota and usage come from `GET /api/balance` (5h session, 7d weekly) and `GET /api/usage`. A current
 plan reports tokens and cost there; a legacy plan reports requests only. For legacy plans the plugin
 taps the `usage` chunk its own requests emit through `llm/stream`, counts input/cached/output per
-model in hourly buckets, keeps 30 days in `$DSH_HOME/ollama-cloud-usage.json`, and aligns the totals
-with the reset times the balance reports. Other clients' traffic stays invisible to that meter, so
-server numbers win when they exist.
+model in hourly buckets, keeps **every** bucket in `$DSH_HOME/ollama-cloud-usage.json` (one row per
+hour per model, so a year of heavy use is a few hundred KB), and aligns the totals with the reset
+times the balance reports. Other clients' traffic stays invisible to that meter, so server numbers
+win when they exist.
+
+`Total = input + cache + output`. pi-ai reports the three as disjoint segments — `input` is the part of
+the prompt that missed the prefix cache, `cached` is the part that hit it — so their sum is prompt plus
+completion. Reasoning is already inside output and is never added a second time.
+
+The history card offers 24h / 7d / 30d / 90d / all. The first three take request counts from the API
+(every client included) and tokens from the local meter; 90d and all exceed what the API answers
+(`range` accepts only 24h, 7d and 30d), so both figures there are local and the card says so.
 
 Every history image is re-sent on every step, and Ollama Cloud rejects an oversized request at the
 gateway before the model runs (413, around 12 MB observed). The plugin keeps image base64 under 6 MiB:
@@ -76,9 +85,10 @@ of that budget.
 
 ![Settings: usage charts and per-model table](docs/ui-settings-usage.png)
 
-The settings page has four parts: connection, quota bars, charts, per-model table. The 24h chart is
-hourly requests. The 7d chart switches between requests and tokens, because requests are the series
-every plan returns. The sidebar footer shows both quota windows. UI copy is Chinese.
+The settings page has four parts: connection, plan quota, usage history, per-model table. The history
+card picks a span (24h / 7d / 30d / 90d / all) and a metric (requests / total tokens), and reports
+requests, total, input, cache and output for that span; the model table follows the same span. The
+sidebar footer shows both quota windows. UI copy is Chinese.
 
 ## Configuration
 
@@ -111,8 +121,8 @@ and layered on top of every catalog sync. Resetting restores the reported value.
 Ollama Cloud 用量：
   会话（5h） ▕█░░░░░░░░░▏ 已用 7.2% · 3 小时后重置
   每周（7d） ▕█░░░░░░░░░▏ 已用 6.4% · 18 小时后重置
-  5h 统计：267 次请求 · 输入 8.9k · 输出 127
-  7d 统计：1.2k 次请求 · 输入 8.9k · 输出 127
+  5h 统计：267 次请求 · 输入 8.9k · 缓存 214k · 输出 127 · 合计 223k
+  7d 统计：1.2k 次请求 · 输入 8.9k · 缓存 1.1M · 输出 127 · 合计 1.1M
 ```
 
 The settings page and the sidebar use these routes over the same origin; scripts can too.
@@ -120,7 +130,7 @@ The settings page and the sidebar use these routes over the same origin; scripts
 | Method | Path | Purpose |
 |---|---|---|
 | `GET` | `/_dsh/ollama-cloud/status` | key configured?, route, model count, last sync |
-| `GET` | `/_dsh/ollama-cloud/usage[?force=1]` | balance windows, usage, token totals |
+| `GET` | `/_dsh/ollama-cloud/usage[?span=24h\|7d\|30d\|90d\|all&force=1]` | balance windows, the chosen span's history and totals |
 | `POST` | `/_dsh/ollama-cloud/key` | `{ "key": "…" }` stores and syncs, `{ "remove": true }` deletes |
 | `POST` | `/_dsh/ollama-cloud/sync` | re-pull the catalog |
 
@@ -144,7 +154,8 @@ There is no way to cap output from here. pi-ai's compatibility probe sends `max_
 which Ollama ignores (it honors `max_tokens`), and `dsh-llm-pi-ai` exposes no switch for that field.
 
 The local meter only sees traffic from this harness home. Another machine or another client will not
-appear in the token totals, and hourly buckets can put a window edge off by up to an hour.
+appear in the token totals, and hourly buckets can put a window edge off by up to an hour. On the 90d
+and all spans even the request counts are local, because the API does not answer those ranges.
 
 When the catalog changes, the sync replaces `llm-pi-ai.providers.ollama-cloud` whole, so any hand
 edits to that route are lost. `syncOnStart: false` makes syncing a manual step.
@@ -152,8 +163,8 @@ edits to that route are lost. `syncOnStart: false` makes syncing a manual step.
 `webTools` and `includeNonToolModels` are read when the tools register, so changing them needs a
 restart. Client-side changes also need one.
 
-The usage endpoint allows 10 requests per minute per user. One refresh is three calls, which is why
-the result is cached and the sidebar polls every five minutes.
+The usage endpoint allows 10 requests per minute per user. One refresh is three calls (four on the
+30d span), which is why the result is cached and the sidebar polls every five minutes.
 
 ## Development
 

@@ -54,9 +54,17 @@ cd ~/Dev/dsh-ollama-cloud && dsh plugin --profile web add link:$PWD
 
 额度与用量来自 `GET /api/balance`（5h 会话、7d 每周）和 `GET /api/usage`。当前套餐会在 usage 里
 返回 token 与费用，旧版套餐只给请求数。旧版套餐下，插件挂 `llm/stream` 读自己每次请求发出的
-`usage` chunk，按「小时|模型」累计 input/cached/output，30 天保留在
-`$DSH_HOME/ollama-cloud-usage.json`，再按 balance 的重置时刻把总量对齐到相同窗口。其他客户端的
-流量不进这个计量，所以有服务端数字时以服务端为准。
+`usage` chunk，按「小时|模型」累计 input/cached/output，**永久保留**在
+`$DSH_HOME/ollama-cloud-usage.json`（一小时一行，一年也就几百 KB），再按 balance 的重置时刻把
+总量对齐到相同窗口。其他客户端的流量不进这个计量，所以有服务端数字时以服务端为准。
+
+合计 token = 输入 + 缓存 + 输出。pi-ai 交出的三段本来就不相交：`input` 只算没命中前缀缓存的
+部分，`cached` 是命中缓存的部分，两者相加才是完整的 prompt，再加上 completion；思考已经是输出的
+一部分，不再加一次。
+
+历史跨度选 24 小时 / 7 天 / 30 天 / 90 天 / 全部。前三个用官方接口的请求数（含其他客户端），
+token 仍来自本机计量；90 天和全部超出官方接口范围（`range` 只收 24h / 7d / 30d），请求数与 token
+都来自本机计量，卡片上会注明。
 
 历史里的图片每一步都会重新发送，请求体过大时 ollama.com 的网关会在模型之前直接 413（实测约 12 MB）。
 插件把图片 base64 压在 6 MiB 以内：`0.2.x` 上会把 `maxRequestImageBytes` 写进路由，适配器到界即停，
@@ -69,8 +77,9 @@ cd ~/Dev/dsh-ollama-cloud && dsh plugin --profile web add link:$PWD
 
 ![设置页：用量图表与模型分布](docs/ui-settings-usage.png)
 
-设置页四块：连接、额度条、图表、模型分布。24 小时图固定为每小时请求数。7 天图在请求和 token 之间
-切换，因为请求数是每种套餐都会返回的序列。侧栏底部也显示这两个额度窗口。
+设置页四块：连接、套餐额度、用量统计、模型分布。用量统计一张卡里选跨度（24 小时 / 7 天 / 30 天 /
+90 天 / 全部）和指标（请求 / 合计 token），图表下给出该跨度的请求、合计、输入、缓存、输出；模型
+分布跟随同一个跨度。侧栏底部仍然显示 5h / 7d 两个额度窗口。
 
 ## 配置
 
@@ -103,8 +112,8 @@ cd ~/Dev/dsh-ollama-cloud && dsh plugin --profile web add link:$PWD
 Ollama Cloud 用量：
   会话（5h） ▕█░░░░░░░░░▏ 已用 7.2% · 3 小时后重置
   每周（7d） ▕█░░░░░░░░░▏ 已用 6.4% · 18 小时后重置
-  5h 统计：267 次请求 · 输入 8.9k · 输出 127
-  7d 统计：1.2k 次请求 · 输入 8.9k · 输出 127
+  5h 统计：267 次请求 · 输入 8.9k · 缓存 214k · 输出 127 · 合计 223k
+  7d 统计：1.2k 次请求 · 输入 8.9k · 缓存 1.1M · 输出 127 · 合计 1.1M
 ```
 
 下面这些路由同源，设置页和侧栏在用，脚本也可以调。
@@ -112,7 +121,7 @@ Ollama Cloud 用量：
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | `GET` | `/_dsh/ollama-cloud/status` | 是否已配置 key、路由名、模型数、上次同步 |
-| `GET` | `/_dsh/ollama-cloud/usage[?force=1]` | 额度窗口、用量、token 合计 |
+| `GET` | `/_dsh/ollama-cloud/usage[?span=24h\|7d\|30d\|90d\|all&force=1]` | 额度窗口、所选跨度的历史与合计 |
 | `POST` | `/_dsh/ollama-cloud/key` | `{ "key": "…" }` 保存并同步，`{ "remove": true }` 删除 |
 | `POST` | `/_dsh/ollama-cloud/sync` | 重新拉取目录 |
 
@@ -135,14 +144,14 @@ Ollama Cloud 用量：
 而 `dsh-llm-pi-ai` 没有暴露这个字段的开关。
 
 本机计量只看得到当前 harness home 的流量。换台机器、换个客户端，token 统计里都不会出现；按小时
-分桶也意味着窗口边缘最多差一小时。
+分桶也意味着窗口边缘最多差一小时。选 90 天或全部时，连请求数也只有本机口径（官方接口不提供）。
 
 目录有变化时，同步会整体替换 `llm-pi-ai.providers.ollama-cloud`，对该路由的手改会丢；把
 `syncOnStart` 设为 `false` 可以让同步变成手动步骤。
 
 `webTools` 和 `includeNonToolModels` 在注册工具时读取，改动要重启；前端侧的改动同理。
 
-用量端点限速 10 次/分钟/用户，一次刷新打三个请求，所以结果有缓存，侧栏五分钟轮询一次。
+用量端点限速 10 次/分钟/用户，一次刷新打三个请求（选 30 天时多一个），所以结果有缓存，侧栏五分钟轮询一次。
 
 ## 开发
 

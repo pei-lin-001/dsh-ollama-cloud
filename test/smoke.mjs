@@ -14,25 +14,34 @@ import {
   contextLength,
   fetchCatalog,
   fetchUsage,
+  fetchRangeReport,
   formatReset,
   formatTokens,
   formatUsage,
   modelEntry,
   quotaBar,
   reasoningEfforts,
+  tokenTotal,
 } from '../lib/ollama.js'
 import {
   apply,
   base64Length,
+  bucketKey,
   deepEqual,
+  foldModels,
+  historyView,
+  localBuckets,
   localHost,
   overlayLocalTokens,
+  parseSpan,
   profileEqual,
   requestImageBudget,
   sameOriginPost,
   schemaDeclaresProperty,
   staleRoutes,
+  tokenColumns,
   trimRequestImages,
+  USAGE_SPANS,
 } from '../lib/index.js'
 
 // --- Thinking levels ---------------------------------------------------------
@@ -152,7 +161,7 @@ assert.equal(typeof usage.sevenDay.buckets[0].requests, 'number', 'daily buckets
 
 const text = formatUsage(usage)
 assert.match(text, /会话（5h） ▕█░+▏ 已用 12\.4% · 2 小时 0 分后重置/)
-assert.match(text, /7d 统计：\n    714 次请求 · 输入 106k · 缓存 46k · 输出 14k · \$0\.0172/)
+assert.match(text, /7d 统计：\n    714 次请求 · 输入 106k · 缓存 46k · 输出 14k · 合计 166k · \$0\.0172/)
 assert.match(text, /glm-5\.3-flash：700 次/)
 assert.equal(formatTokens(999), '999')
 assert.equal(formatTokens(1234), '1.2k')
@@ -172,6 +181,30 @@ const legacy = await fetchUsage({ base: 'https://ollama.com', key: 'test' })
 assert.equal(legacy.tokenSource, 'legacy')
 assert.equal(legacy.fiveHour.inputTokens, undefined)
 assert.match(formatUsage(legacy), /token 统计来自本机 dsh 计量/)
+
+// A 30d report is the third range the server answers; same shape, longer span.
+globalThis.fetch = async (url) => {
+  if (url.includes('range=30d')) {
+    const payload = {
+      range: '30d',
+      granularity: 'day',
+      from: '2026-09-18T00:00:00Z',
+      until: '2026-10-18T00:00:00Z',
+      buckets: [{ from: '2026-10-17T00:00:00Z', request_count: 4, input_tokens: 8, cached_input_tokens: 2, output_tokens: 1 }],
+      totals: { request_count: 4, input_tokens: 8, cached_input_tokens: 2, output_tokens: 1 },
+    }
+    return { ok: true, status: 200, text: async () => JSON.stringify(payload) }
+  }
+  return { ok: false, status: 400, text: async () => JSON.stringify({ error: 'range must be 24h, 7d, or 30d' }) }
+}
+const report30 = await fetchRangeReport({ base: 'https://ollama.com', key: 'test', range: '30d' })
+assert.equal(report30.granularity, 'day')
+assert.equal(report30.buckets.length, 1)
+assert.equal(report30.buckets[0].requests, 4)
+assert.equal(report30.buckets[0].totalTokens, 11, 'a 30d bucket totals its own tokens')
+assert.equal(report30.totals.request_count, undefined, 'only documented fields survive normalization')
+assert.equal(report30.totals.requests, 4)
+await assert.rejects(() => fetchRangeReport({ base: 'https://ollama.com', key: 'test', range: '90d' }), /90d/)
 
 // --- Legacy overlay: the 7d chart covers the weekly window ------------------
 
@@ -218,6 +251,82 @@ assert.deepEqual(
 assert.deepEqual(legacyReport.sevenDay.buckets.map((bucket) => bucket.outputTokens), [12, 4, 2])
 assert.deepEqual(legacyReport.hourly.map((bucket) => bucket.inputTokens), [40], 'the 24h chart still overlays by hour')
 assert.equal(legacyReport.fiveHour.inputTokens, 30)
+
+// --- Totals: input + cache + output ----------------------------------------
+
+assert.equal(tokenTotal({ inputTokens: 10, cachedTokens: 90, outputTokens: 5 }), 105)
+assert.equal(tokenTotal({ inputTokens: 10, outputTokens: 5 }), 15, 'a plan that reports no cache still totals')
+assert.equal(tokenTotal({}), undefined, 'no reported tokens is not a claimed zero')
+assert.equal(tokenTotal(null), undefined)
+assert.equal(usage.sevenDay.totalTokens, 165600, 'a server window carries the headline total')
+assert.equal(usage.sevenDay.models[0].totalTokens, 110000, 'so does a model row')
+assert.equal(legacyReport.sevenDay.totalTokens, 108, 'the local overlay totals input + cache + output')
+assert.equal(legacyReport.hourly[0].totalTokens, 48, 'every bucket carries its own total')
+
+// --- History view: any span, server first, meter for the rest ---------------
+
+assert.deepEqual(Object.keys(USAGE_SPANS), ['24h', '7d', '30d', '90d', 'all'])
+assert.equal(parseSpan('30d'), '30d')
+assert.equal(parseSpan('90d'), '90d')
+assert.equal(parseSpan('nonsense'), '7d', 'an unknown span falls back to the default')
+assert.equal(parseSpan(undefined), '7d')
+
+const viewNow = Date.parse('2026-10-18T04:30:00Z')
+const meterSeries = [
+  { hour: '2026-10-17T23', requests: 2, inputTokens: 10, cachedTokens: 100, outputTokens: 5, reasoningTokens: 0 },
+  { hour: '2026-10-18T00', requests: 1, inputTokens: 4, cachedTokens: 40, outputTokens: 2, reasoningTokens: 0 },
+  { hour: '2026-10-18T03', requests: 3, inputTokens: 6, cachedTokens: 60, outputTokens: 3, reasoningTokens: 0 },
+]
+const meterModels = [{ model: 'glm-5.3-flash', requests: 6, inputTokens: 20, cachedTokens: 200, outputTokens: 10, reasoningTokens: 0 }]
+const sinceMs = Date.parse('2026-10-16T00:00:00Z')
+
+// "Everything recorded": the meter fills every day of the span, gaps included.
+const allSpan = historyView({ span: 'all', series: meterSeries, localModels: meterModels, since: sinceMs, now: viewNow })
+assert.equal(allSpan.source, 'local', 'beyond 30 days the meter is the only source')
+assert.equal(allSpan.granularity, 'day')
+assert.equal(allSpan.buckets.length, 3, 'one bucket per day, quiet days included')
+assert.deepEqual(allSpan.buckets.map((bucket) => bucket.requests), [0, 2, 4])
+assert.equal(allSpan.totals.totalTokens, 230, 'span total is input + cache + output')
+assert.equal(allSpan.totals.cachedTokens, 200)
+assert.equal(allSpan.totals.inputTokens, 20)
+assert.equal(allSpan.models[0].totalTokens, 230)
+assert.equal(allSpan.since, '2026-10-16T00:00:00.000Z', 'the view says how far back it can answer')
+
+// A span the server reports keeps the server's request counts (they include
+// other clients) and takes its token columns from the meter.
+const daySpan = historyView({
+  span: '24h',
+  series: meterSeries,
+  localModels: meterModels,
+  serverBuckets: [
+    { from: '2026-10-18T03:00:00Z', requests: 9 },
+    { from: '2026-10-18T04:00:00Z', requests: 1 },
+  ],
+  since: sinceMs,
+  now: viewNow,
+})
+assert.equal(daySpan.source, 'server')
+assert.equal(daySpan.granularity, 'hour')
+assert.deepEqual(daySpan.buckets.map((bucket) => bucket.requests), [9, 1], 'request counts stay the server\'s')
+assert.deepEqual(daySpan.buckets.map((bucket) => bucket.totalTokens), [69, undefined], 'an untouched bucket claims no tokens')
+assert.equal(daySpan.totals.requests, 10)
+assert.equal(daySpan.totals.totalTokens, 69)
+
+// Local bucket helpers the host and this test share.
+assert.equal(bucketKey('2026-10-18T03:00:00Z', 'hour'), '2026-10-18T03')
+assert.equal(bucketKey('2026-10-18T03:00:00Z', 'day'), '2026-10-18')
+assert.equal(bucketKey(undefined, 'day'), '')
+const indexed = localBuckets(meterSeries, 'day')
+assert.equal(indexed.get('2026-10-18').requests, 4)
+assert.equal(indexed.get('2026-10-18').totalTokens, 115)
+assert.deepEqual(tokenColumns({}), { inputTokens: 0, cachedTokens: 0, outputTokens: 0, totalTokens: 0 })
+assert.deepEqual(
+  foldModels([
+    { models: [{ model: 'a', requests: 2, inputTokens: 5 }, { model: 'b', requests: 1 }] },
+    { models: [{ model: 'a', requests: 3, inputTokens: 7 }] },
+  ]).map((row) => [row.model, row.requests, row.inputTokens]),
+  [['a', 5, 12], ['b', 1, undefined]],
+)
 
 // --- Local token meter ------------------------------------------------------
 
@@ -267,6 +376,20 @@ assert.deepEqual(
   { requests: 3, inputTokens: 15, outputTokens: 7, cachedTokens: 0, reasoningTokens: 0 },
   'both processes keep their rows, and a re-flush does not double count',
 )
+
+// History is kept, not windowed: a bucket older than 30 days survives unless a
+// caller asks for a retention window explicitly.
+const keepPath = join(dir, 'keep.json')
+const oldAt = Date.parse('2026-08-01T00:00:00Z')
+const oldMeter = await openMeter({ path: keepPath, now: () => oldAt })
+oldMeter.record({ model: 'glm-5.3-flash', usage: { inputTokens: 7 } })
+await oldMeter.flush()
+const kept = await openMeter({ path: keepPath, now: () => nowMs })
+assert.equal(kept.totals({ from: 0 }).inputTokens, 7, 'a bucket older than 30 days is still there')
+assert.equal(kept.oldest(), oldAt, 'the meter reports how far back it goes')
+const trimmedMeter = await openMeter({ path: keepPath, now: () => nowMs, retentionMs: 30 * DAY })
+await trimmedMeter.flush()
+assert.equal((await openMeter({ path: keepPath, now: () => nowMs })).totals({ from: 0 }).inputTokens, 0, 'an explicit retention still prunes')
 
 // Context overrides survive a restart and disappear on delete.
 const overridePath = join(dir, 'context.json')
